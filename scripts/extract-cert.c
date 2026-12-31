@@ -21,10 +21,13 @@
 #include <openssl/bio.h>
 #include <openssl/pem.h>
 #include <openssl/err.h>
-#if OPENSSL_VERSION_MAJOR >= 3
+#include <openssl/opensslv.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+# define USE_PKCS11_PROVIDER
 # include <openssl/provider.h>
 # include <openssl/store.h>
-#else
+#elif !defined(OPENSSL_NO_ENGINE) && !defined(OPENSSL_NO_DEPRECATED_3_0)
+# define USE_PKCS11_ENGINE
 # include <openssl/engine.h>
 #endif
 
@@ -73,7 +76,9 @@ static void drain_openssl_errors(void)
 		}					\
 	} while(0)
 
+#ifdef USE_PKCS11_ENGINE
 static const char *key_pass;
+#endif
 static BIO *wb;
 static char *cert_dst;
 static int kbuild_verbose;
@@ -92,10 +97,10 @@ static void write_cert(X509 *x509)
 		fprintf(stderr, "Extracted cert: %s\n", buf);
 }
 
-#if OPENSSL_VERSION_MAJOR >= 3
 static X509 *load_cert_pkcs11(const char *cert_src)
 {
 	X509 *cert = NULL;
+#ifdef USE_PKCS11_PROVIDER
 	OSSL_STORE_CTX *store;
 
 	if (!OSSL_PROVIDER_try_load(NULL, "pkcs11", true))
@@ -122,10 +127,34 @@ static X509 *load_cert_pkcs11(const char *cert_src)
 			break;
 	}
 	OSSL_STORE_close(store);
+#elif defined(USE_PKCS11_ENGINE)
+	ENGINE *e;
+	struct {
+		const char *cert_id;
+		X509 *cert;
+	} parms;
 
+	parms.cert_id = cert_src;
+	parms.cert = NULL;
+
+	ENGINE_load_builtin_engines();
+	drain_openssl_errors();
+	e = ENGINE_by_id("pkcs11");
+	ERR(!e, "Load PKCS#11 ENGINE");
+	if (ENGINE_init(e))
+		drain_openssl_errors();
+	else
+		ERR(1, "ENGINE_init");
+	if (key_pass)
+		ERR(!ENGINE_ctrl_cmd_string(e, "PIN", key_pass, 0), "Set PKCS#11 PIN");
+	ENGINE_ctrl_cmd(e, "LOAD_CERT_CTRL", 0, &parms, NULL, 1);
+	ERR(!parms.cert, "Get X.509 from PKCS#11");
+	cert = parms.cert;
+#else
+	ERR(1, "no pkcs11 engine/provider available");
+#endif
 	return cert;
 }
-#endif
 
 int main(int argc, char **argv)
 {
@@ -137,7 +166,9 @@ int main(int argc, char **argv)
 
 	kbuild_verbose = atoi(getenv("KBUILD_VERBOSE")?:"0");
 
+#ifdef USE_PKCS11_ENGINE
         key_pass = getenv("KBUILD_SIGN_PIN");
+#endif
 
 	if (argc != 3)
 		format();
@@ -152,35 +183,10 @@ int main(int argc, char **argv)
 		fclose(f);
 		exit(0);
 	} else if (!strncmp(cert_src, "pkcs11:", 7)) {
-#if OPENSSL_VERSION_MAJOR >= 3
 		X509 *cert = load_cert_pkcs11(cert_src);
 
 		ERR(!cert, "load_cert_pkcs11 failed");
 		write_cert(cert);
-#else
-		ENGINE *e;
-		struct {
-			const char *cert_id;
-			X509 *cert;
-		} parms;
-
-		parms.cert_id = cert_src;
-		parms.cert = NULL;
-
-		ENGINE_load_builtin_engines();
-		drain_openssl_errors();
-		e = ENGINE_by_id("pkcs11");
-		ERR(!e, "Load PKCS#11 ENGINE");
-		if (ENGINE_init(e))
-			drain_openssl_errors();
-		else
-			ERR(1, "ENGINE_init");
-		if (key_pass)
-			ERR(!ENGINE_ctrl_cmd_string(e, "PIN", key_pass, 0), "Set PKCS#11 PIN");
-		ENGINE_ctrl_cmd(e, "LOAD_CERT_CTRL", 0, &parms, NULL, 1);
-		ERR(!parms.cert, "Get X.509 from PKCS#11");
-		write_cert(parms.cert);
-#endif
 	} else {
 		BIO *b;
 		X509 *x509;
